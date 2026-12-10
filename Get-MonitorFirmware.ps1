@@ -5,9 +5,9 @@
 
 .DESCRIPTION
     Identifies each active monitor from its EDID, then reads the VESA
-    Display Firmware Level (DDC/CI VCP code 0xC9) through the Windows
-    monitor configuration API. The Philips 271E on this PC reports itself
-    as 271E1SC.
+    Display Firmware Level (DDC/CI VCP code 0xC9). The same query works
+    for any brand that implements that standard code. A monitor that does
+    not answer is reported as unavailable.
 
 .PARAMETER Model
     Optional text filter matched against the DDC model, EDID name, and
@@ -20,8 +20,8 @@
     .\Get-MonitorFirmware.ps1 -Model 271E
 
 .NOTES
-    FirmwareLevel is the value the panel returns. It is not the longer
-    version string shown by Philips SmartControl.
+    FirmwareLevel is the two-byte value the panel returns on VCP 0xC9.
+    Some vendors also publish a longer version string in their own tools.
 #>
 Param(
     [Parameter()]
@@ -375,24 +375,34 @@ Function Get-PnpHardwareId {
     Return ""
 }
 
-Function Format-FirmwareLevel {
+Function Convert-Win32Code {
     Param(
-        [UInt32]$Current
+        [Int64]$Value
     )
 
-    $Major = [Int](($Current -Shr 8) -Band 0xFF)
-    $Minor = [Int]($Current -Band 0xFF)
+    # Win32 HRESULTs arrive as negative Int32 values. A direct [UInt32] cast
+    # throws "Value was either too large or too small for a UInt32."
+    $Bytes = [System.BitConverter]::GetBytes($Value)
+    Return [System.BitConverter]::ToUInt32($Bytes, 0)
+}
+
+Function Format-FirmwareLevel {
+    Param(
+        [Int64]$Current
+    )
+
+    $Bits = Convert-Win32Code -Value $Current
+    $Major = [Int](($Bits -Shr 8) -Band 0xFF)
+    $Minor = [Int]($Bits -Band 0xFF)
     Return ("{0}.{1}" -f $Major, $Minor)
 }
 
 Function Format-MccsVersion {
     Param(
-        [UInt32]$Current
+        [Int64]$Current
     )
 
-    $Major = [Int](($Current -Shr 8) -Band 0xFF)
-    $Minor = [Int]($Current -Band 0xFF)
-    Return ("{0}.{1}" -f $Major, $Minor)
+    Return (Format-FirmwareLevel -Current $Current)
 }
 
 Function Convert-DdcError {
@@ -400,13 +410,16 @@ Function Convert-DdcError {
         [Int]$Win32Error
     )
 
-    $Code = [UInt32]([Int64]$Win32Error -Band 0xFFFFFFFF)
-    Switch ($Code) {
-        0xC0262584 { Return "The monitor does not support VCP 0xC9 (Display Firmware Level)." }
-        0xC0262582 { Return "DDC/CI transmit failed. Enable DDC/CI in the monitor menu and try again." }
-        0xC0262583 { Return "DDC/CI receive failed. Enable DDC/CI in the monitor menu and try again." }
-        0x0000001F { Return "The monitor did not answer this DDC/CI read. Wait a moment and run the script again." }
-        Default { Return ("DDC/CI read failed (0x{0:X8})." -f $Code) }
+    $Code = Convert-Win32Code -Value $Win32Error
+    $Hex = "{0:X8}" -f $Code
+    Switch ($Hex) {
+        "C0262584" { Return "The monitor does not support VCP 0xC9 (Display Firmware Level)." }
+        "C0262582" { Return "DDC/CI transmit failed. Enable DDC/CI in the monitor menu and try again." }
+        "C0262583" { Return "DDC/CI receive failed. Enable DDC/CI in the monitor menu and try again." }
+        "C0262585" { Return "The monitor returned data DDC/CI could not use." }
+        "0000001F" { Return "The monitor did not answer this DDC/CI read. Wait a moment and run the script again." }
+        "00000005" { Return "Windows denied the DDC/CI read." }
+        Default { Return ("DDC/CI read failed (0x{0})." -f $Hex) }
     }
 }
 
@@ -485,13 +498,22 @@ Function Find-EdidRecord {
 
     If (-Not [String]::IsNullOrWhiteSpace($CapabilityModel)) {
         ForEach ($Record In $EdidRecords) {
-            $ShortName = $Record.FriendlyName
-            If ($ShortName -Like "PHL *") {
-                $ShortName = $ShortName.Substring(4)
+            $Names = @([String]$Record.FriendlyName)
+            $Prefix = [Regex]::Match([String]$Record.FriendlyName, '^[A-Za-z]{3} (.+)$')
+            If ($Prefix.Success) {
+                $Names += $Prefix.Groups[1].Value
             }
 
-            If (-Not [String]::IsNullOrWhiteSpace($ShortName) -And $CapabilityModel.StartsWith($ShortName)) {
-                Return $Record
+            ForEach ($Name In $Names) {
+                If ([String]::IsNullOrWhiteSpace($Name)) {
+                    Continue
+                }
+
+                $ModelStartsWithName = $CapabilityModel.StartsWith($Name, [StringComparison]::OrdinalIgnoreCase)
+                $NameStartsWithModel = $Name.StartsWith($CapabilityModel, [StringComparison]::OrdinalIgnoreCase)
+                If ($ModelStartsWithName -Or $NameStartsWithModel) {
+                    Return $Record
+                }
             }
         }
     }
@@ -508,8 +530,10 @@ Function Get-MonitorFirmware {
     $EdidRecords = @(Get-ActiveMonitorEdid)
     $Readings = @([MonitorFirmwareNative]::ReadAll())
     $Results = @()
+    $UsedInstanceNames = New-Object System.Collections.Generic.List[String]
 
     ForEach ($Reading In $Readings) {
+        Try {
         $CapabilityModel = Get-CapabilityField -Capabilities $Reading.Capabilities -Name "model"
         $MccsFromCaps = Get-CapabilityField -Capabilities $Reading.Capabilities -Name "mccs_ver"
         $MpuVersion = Get-CapabilityField -Capabilities $Reading.Capabilities -Name "mpu_ver"
@@ -529,6 +553,10 @@ Function Get-MonitorFirmware {
             If ($Edid.Year -Gt 0) {
                 $Manufactured = ("{0}, week {1}" -f $Edid.Year, $Edid.Week)
             }
+
+            If (-Not [String]::IsNullOrWhiteSpace($Edid.InstanceName) -And -Not $UsedInstanceNames.Contains([String]$Edid.InstanceName)) {
+                $UsedInstanceNames.Add([String]$Edid.InstanceName)
+            }
         }
 
         $ReportedModel = $CapabilityModel
@@ -542,7 +570,10 @@ Function Get-MonitorFirmware {
         $FirmwareLevel = ""
         $FirmwareRaw = ""
         $DdcCi = "Available"
-        $Note = "FirmwareLevel is VESA VCP 0xC9 (Display Firmware Level), read from the monitor over DDC/CI. A longer Philips SmartControl version is included only when the capabilities string publishes one."
+        $Note = "FirmwareLevel is VESA VCP 0xC9 (Display Firmware Level), read from the monitor over DDC/CI."
+        If ($Manufacturer -Eq "PHL") {
+            $Note = "$Note Philips SmartControl shows its own version string when the monitor publishes one."
+        }
 
         If ($Reading.FirmwareOk) {
             $FirmwareLevel = Format-FirmwareLevel -Current $Reading.FirmwareCurrent
@@ -594,15 +625,67 @@ Function Get-MonitorFirmware {
             DdcCi          = $DdcCi
             Note           = $Note
         }
+        }
+        Catch {
+            $Results += [PSCustomObject]@{
+                Model          = [String]$Reading.GdiDeviceName
+                Manufacturer   = ""
+                EdidName       = ""
+                ProductCode    = ""
+                SerialNumber   = ""
+                Manufactured   = ""
+                FirmwareLevel  = "Unavailable"
+                FirmwareRaw    = ""
+                MccsVersion    = ""
+                Controller     = ""
+                Display        = [String]$Reading.GdiDeviceName
+                PnpId          = ""
+                DdcCi          = "Unavailable"
+                Note           = ("Could not read this monitor: {0}" -f $_.Exception.Message)
+            }
+        }
+    }
+
+    ForEach ($Record In $EdidRecords) {
+        If ($UsedInstanceNames.Contains([String]$Record.InstanceName)) {
+            Continue
+        }
+
+        $Manufactured = ""
+        If ($Record.Year -Gt 0) {
+            $Manufactured = ("{0}, week {1}" -f $Record.Year, $Record.Week)
+        }
+
+        $ReportedModel = [String]$Record.FriendlyName
+        If ([String]::IsNullOrWhiteSpace($ReportedModel)) {
+            $ReportedModel = [String]$Record.ProductCode
+        }
+
+        $Results += [PSCustomObject]@{
+            Model          = $ReportedModel
+            Manufacturer   = [String]$Record.Manufacturer
+            EdidName       = [String]$Record.FriendlyName
+            ProductCode    = [String]$Record.ProductCode
+            SerialNumber   = [String]$Record.SerialNumber
+            Manufactured   = $Manufactured
+            FirmwareLevel  = "Unavailable"
+            FirmwareRaw    = ""
+            MccsVersion    = ""
+            Controller     = ""
+            Display        = ""
+            PnpId          = ""
+            DdcCi          = "Unavailable"
+            Note           = "Windows reported this display in EDID. It did not return a DDC/CI firmware reading."
+        }
     }
 
     If (-Not [String]::IsNullOrWhiteSpace($Model)) {
         $Results = @($Results | Where-Object {
-            $_.Model -Like "*$Model*" -Or $_.EdidName -Like "*$Model*" -Or $_.ProductCode -Like "*$Model*" -Or $_.PnpId -Like "*$Model*"
+            $_.Model -Like "*$Model*" -Or $_.EdidName -Like "*$Model*" -Or $_.ProductCode -Like "*$Model*" -Or $_.PnpId -Like "*$Model*" -Or $_.Manufacturer -Like "*$Model*"
         })
     }
 
-    Return @($Results | Sort-Object @{ Expression = { $_.Model -Like "*271E*" }; Descending = $True }, Model)
+    Return @($Results | Sort-Object Manufacturer, Model)
 }
 
 If ($MyInvocation.InvocationName -Ne ".") {
