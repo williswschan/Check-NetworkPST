@@ -3,7 +3,9 @@ $Script:CheckNames = @(
     "2 Cisco UI",
     "3 Wi-Fi address",
     "4 Untrusted network",
-    "5 Headend probe"
+    "5 Headend probe",
+    "6 Not VPN certificate",
+    "7 HTTP login redirect"
 )
 $Script:CheckStatus = @{}
 $Script:CheckDetail = @{}
@@ -35,25 +37,25 @@ Function Show-CheckBoard {
         $Detail = [String]$Script:CheckDetail[$Name]
         If ($Status -Eq "PASS") {
             $PassCount = $PassCount + 1
-            Write-Host "[INFO] PASS  $Name - $Detail"
+            Write-Host "[INFO] PASS  $Name - $Detail" -ForegroundColor Green
         }
         ElseIf ($Status -Eq "WARN") {
             $FailCount = $FailCount + 1
-            Write-Host "[WARN] WARN  $Name - $Detail"
+            Write-Host "[WARN] WARN  $Name - $Detail" -ForegroundColor Yellow
         }
         Else {
             $FailCount = $FailCount + 1
-            Write-Host "[ERROR] FAIL  $Name - $Detail"
+            Write-Host "[ERROR] FAIL  $Name - $Detail" -ForegroundColor Red
         }
     }
 
     Write-Host ""
     Write-Host "[INFO] Passed=$PassCount Failed=$FailCount"
     If ($FailCount -Gt 0) {
-        Write-Host "[ERROR] The lines still on FAIL are the reason the Cisco browser is not showing."
+        Write-Host "[ERROR] The lines still on FAIL are the reason the Cisco browser is not showing." -ForegroundColor Red
     }
     Else {
-        Write-Host "[INFO] Every requirement is passing."
+        Write-Host "[INFO] Every requirement is passing." -ForegroundColor Green
     }
 }
 
@@ -365,18 +367,45 @@ Function Test-CertificateMatchesHost {
     Return $False
 }
 
-Function Get-HostToken {
+Function Get-ProbeEndpoints {
     Param(
         [String]$Address
     )
 
-    $Token = $Address.Trim()
-    $Slash = $Token.IndexOf("/")
-    If ($Slash -Gt 0) {
-        $Token = $Token.Substring(0, $Slash)
+    $Endpoints = @()
+    If ($Address -Eq $Null -Or $Address.Trim() -Eq "") {
+        Return $Endpoints
     }
 
-    Return $Token.Trim()
+    $Parts = $Address.Split(@(",", ";"), [System.StringSplitOptions]::RemoveEmptyEntries)
+    ForEach ($Part In $Parts) {
+        $Token = $Part.Trim()
+        If ($Token -Eq "") {
+            Continue
+        }
+
+        $Slash = $Token.IndexOf("/")
+        If ($Slash -Gt 0) {
+            $Token = $Token.Substring(0, $Slash).Trim()
+        }
+
+        $LastColon = $Token.LastIndexOf(":")
+        If ($LastColon -Gt 0) {
+            $PortText = $Token.Substring($LastColon + 1)
+            $PortNumber = 0
+            $PortIsNumber = [Int]::TryParse($PortText, [Ref]$PortNumber)
+            $HostOnly = $Token.Substring(0, $LastColon)
+            If ($PortIsNumber -Eq $True -And $HostOnly.Contains(":") -Eq $False -And $HostOnly -Ne "") {
+                $Token = $HostOnly
+            }
+        }
+
+        If ($Token -Ne "" -And $Endpoints -NotContains $Token) {
+            $Endpoints += $Token
+        }
+    }
+
+    Return $Endpoints
 }
 
 Function Invoke-TlsProbe {
@@ -509,6 +538,34 @@ Function Invoke-HttpProbe {
     Return $Outcome
 }
 
+Function Test-IpAddress {
+    Param(
+        [String]$HostName
+    )
+
+    $Parsed = $Null
+    Return [System.Net.IPAddress]::TryParse($HostName, [Ref]$Parsed)
+}
+
+Function Write-HeadendResults {
+    Param(
+        [String]$ProbeStatus,
+        [String]$ProbeDetail,
+        [String]$CertificateStatus,
+        [String]$CertificateDetail,
+        [String]$HttpStatus,
+        [String]$HttpDetail
+    )
+
+    $Script:CheckStatus["5 Headend probe"] = $ProbeStatus
+    $Script:CheckDetail["5 Headend probe"] = $ProbeDetail
+    $Script:CheckStatus["6 Not VPN certificate"] = $CertificateStatus
+    $Script:CheckDetail["6 Not VPN certificate"] = $CertificateDetail
+    $Script:CheckStatus["7 HTTP login redirect"] = $HttpStatus
+    $Script:CheckDetail["7 HTTP login redirect"] = $HttpDetail
+    Show-CheckBoard
+}
+
 Function Test-HeadendProbe {
     Param(
         [System.Xml.XmlDocument]$Document,
@@ -516,28 +573,38 @@ Function Test-HeadendProbe {
     )
 
     If ($WifiReady -Eq $False) {
-        Write-CheckResult -Name "5 Headend probe" -Status "FAIL" -Detail "Wi-Fi has no address, so the headend was not probed this cycle."
+        $Detail = "Wi-Fi has no address, so the headend was not probed this cycle."
+        Write-HeadendResults -ProbeStatus "FAIL" -ProbeDetail $Detail -CertificateStatus "FAIL" -CertificateDetail $Detail -HttpStatus "FAIL" -HttpDetail $Detail
         Return
     }
 
     If ($Document -Eq $Null) {
-        Write-CheckResult -Name "5 Headend probe" -Status "FAIL" -Detail "No Cisco VPN profile was found, so the headend address is unknown."
+        $Detail = "No Cisco VPN profile was found, so the headend address is unknown."
+        Write-HeadendResults -ProbeStatus "FAIL" -ProbeDetail $Detail -CertificateStatus "FAIL" -CertificateDetail $Detail -HttpStatus "FAIL" -HttpDetail $Detail
         Return
     }
 
-    $Addresses = @(Get-AllXmlValues -Document $Document -TagName "HostAddress" | ForEach-Object { Get-HostToken -Address $_ } | Where-Object { $_ -Ne "" } | Select-Object -Unique)
+    $Addresses = @()
+    ForEach ($RawAddress In @(Get-AllXmlValues -Document $Document -TagName "HostAddress")) {
+        ForEach ($Endpoint In @(Get-ProbeEndpoints -Address $RawAddress)) {
+            If ($Addresses -NotContains $Endpoint) {
+                $Addresses += $Endpoint
+            }
+        }
+    }
     If ($Addresses.Count -Eq 0) {
-        Write-CheckResult -Name "5 Headend probe" -Status "FAIL" -Detail "The profile has no HostAddress entries."
+        $Detail = "The profile has no HostAddress entries."
+        Write-HeadendResults -ProbeStatus "FAIL" -ProbeDetail $Detail -CertificateStatus "FAIL" -CertificateDetail $Detail -HttpStatus "FAIL" -HttpDetail $Detail
         Return
     }
 
-    $SelectedHost = ""
+    $SelectedEndpoints = @()
     ForEach ($PreferenceFile In @(Get-PreferenceFiles)) {
         Try {
             $Preference = Read-XmlDocument -Path $PreferenceFile
-            $SelectedHost = Get-FirstXmlValue -Document $Preference -TagName "DefaultHostAddress"
-            If ($SelectedHost -Ne $Null -And $SelectedHost -Ne "") {
-                $SelectedHost = Get-HostToken -Address $SelectedHost
+            $SelectedRaw = Get-FirstXmlValue -Document $Preference -TagName "DefaultHostAddress"
+            $SelectedEndpoints = @(Get-ProbeEndpoints -Address $SelectedRaw)
+            If ($SelectedEndpoints.Count -Gt 0) {
                 Break
             }
         }
@@ -548,41 +615,114 @@ Function Test-HeadendProbe {
 
     $Targets = $Addresses
     $SelectionNote = "No selected headend in preferences. Probing every profile headend."
-    If ($SelectedHost -Ne "") {
-        $SelectionNote = "Selected headend is $SelectedHost."
-        $Targets = @($SelectedHost)
+    If ($SelectedEndpoints.Count -Gt 0) {
+        $SelectionNote = "Selected headend is $($SelectedEndpoints -Join ', ')."
+        $Targets = $SelectedEndpoints
     }
 
-    $FailureNotes = @()
-    ForEach ($TargetHost In $Targets) {
-        Write-CheckResult -Name "5 Headend probe" -Status "FAIL" -Detail "$SelectionNote Probing $TargetHost."
-        $Tls = Invoke-TlsProbe -HostName $TargetHost -TimeoutMs 8000
-        If ($Tls.Kind -Ne "Certificate") {
-            $FailureNotes += "$TargetHost TLS $($Tls.Kind): $($Tls.Detail)"
-            Continue
-        }
+    $TargetText = $Targets -Join ", "
+    Write-HeadendResults -ProbeStatus "FAIL" -ProbeDetail "$SelectionNote Probing $TargetText." -CertificateStatus "FAIL" -CertificateDetail "$SelectionNote Probing $TargetText." -HttpStatus "FAIL" -HttpDetail "$SelectionNote Probing $TargetText."
 
-        $MatchesHost = Test-CertificateMatchesHost -Certificate $Tls.Certificate -HostName $TargetHost
-        If ($MatchesHost -Eq $True) {
-            $FailureNotes += "$TargetHost presented its own VPN certificate. This is not a captive-portal answer."
-            Continue
+    $FailureNotes = @()
+    $CertificatePassDetail = $Null
+    $CertificateFailNotes = @()
+    $HttpPassDetail = $Null
+    $HttpFailNotes = @()
+    $PortalPassDetail = $Null
+    $RedirectCodes = @(301, 302, 303, 307, 308)
+
+    ForEach ($TargetHost In $Targets) {
+        $Tls = Invoke-TlsProbe -HostName $TargetHost -TimeoutMs 8000
+        $CertificateDifferent = $False
+        $ThisCertificateDetail = ""
+
+        If ($Tls.Kind -Ne "Certificate") {
+            $CertificateFailNotes += "$TargetHost did not return a certificate. TLS $($Tls.Kind): $($Tls.Detail)"
+        }
+        Else {
+            $SubjectText = [String]$Tls.Certificate.Subject
+            $MatchesHost = Test-CertificateMatchesHost -Certificate $Tls.Certificate -HostName $TargetHost
+            If ($MatchesHost -Eq $True) {
+                $ThisCertificateDetail = "$TargetHost certificate matches that address, so this is the company VPN certificate. Subject: $SubjectText."
+                $CertificateFailNotes += $ThisCertificateDetail
+            }
+            Else {
+                $CertificateDifferent = $True
+                $ThisCertificateDetail = "$TargetHost certificate does not name that address. Subject: $SubjectText."
+                If (Test-IpAddress -HostName $TargetHost) {
+                    $ThisCertificateDetail = "$ThisCertificateDetail The saved address is an IP, so a company certificate issued to a DNS name also fails this name match."
+                }
+                If ($CertificatePassDetail -Eq $Null) {
+                    $CertificatePassDetail = $ThisCertificateDetail
+                }
+            }
         }
 
         $Http = Invoke-HttpProbe -HostName $TargetHost -TimeoutMs 8000
-        $RedirectCodes = @(301, 302, 303, 307, 308)
+        $HttpRedirect = $False
+        $ThisHttpDetail = ""
         If ($Http.Kind -Eq "Response" -And $RedirectCodes -Contains $Http.StatusCode -And $Http.Location -Ne "") {
-            Write-CheckResult -Name "5 Headend probe" -Status "PASS" -Detail "$TargetHost returned a different certificate and HTTP $($Http.StatusCode) to $($Http.Location)."
-            Return
+            $HttpRedirect = $True
+            $ThisHttpDetail = "$TargetHost returned HTTP $($Http.StatusCode) to $($Http.Location)."
+            If ($HttpPassDetail -Eq $Null) {
+                $HttpPassDetail = $ThisHttpDetail
+            }
+        }
+        Else {
+            $HttpFailNotes += "$TargetHost did not return a login redirect. $($Http.Detail)"
         }
 
-        $FailureNotes += "$TargetHost presented a different certificate, but the HTTP probe did not return a login redirect. $($Http.Detail)"
+        If ($CertificateDifferent -Eq $True -And $HttpRedirect -Eq $True) {
+            $PortalPassDetail = "$TargetHost returned a different certificate and HTTP $($Http.StatusCode) to $($Http.Location)."
+            $CertificatePassDetail = $ThisCertificateDetail
+            $HttpPassDetail = $ThisHttpDetail
+            Break
+        }
+        ElseIf ($Tls.Kind -Ne "Certificate") {
+            $FailureNotes += "$TargetHost TLS $($Tls.Kind): $($Tls.Detail)"
+        }
+        ElseIf ($CertificateDifferent -Eq $False) {
+            $OwnVpnNote = "$TargetHost presented its own VPN certificate. This is not a captive-portal answer."
+            If ($HttpRedirect -Eq $True) {
+                $OwnVpnNote = "$OwnVpnNote HTTP $($Http.StatusCode) to $($Http.Location)."
+            }
+            $FailureNotes += $OwnVpnNote
+        }
+        Else {
+            $FailureNotes += "$TargetHost presented a different certificate, but the HTTP probe did not return a login redirect. $($Http.Detail)"
+        }
+    }
+
+    $CertificateStatus = "FAIL"
+    $CertificateDetail = ($CertificateFailNotes -Join " ")
+    If ($CertificatePassDetail -Ne $Null) {
+        $CertificateStatus = "PASS"
+        $CertificateDetail = $CertificatePassDetail
+    }
+    If ($CertificateDetail -Eq $Null -Or $CertificateDetail -Eq "") {
+        $CertificateDetail = "No certificate comparison was completed."
+    }
+
+    $HttpStatus = "FAIL"
+    $HttpDetail = ($HttpFailNotes -Join " ")
+    If ($HttpPassDetail -Ne $Null) {
+        $HttpStatus = "PASS"
+        $HttpDetail = $HttpPassDetail
+    }
+    If ($HttpDetail -Eq $Null -Or $HttpDetail -Eq "") {
+        $HttpDetail = "No HTTP probe was completed."
+    }
+
+    If ($PortalPassDetail -Ne $Null) {
+        Write-HeadendResults -ProbeStatus "PASS" -ProbeDetail $PortalPassDetail -CertificateStatus "PASS" -CertificateDetail $CertificatePassDetail -HttpStatus "PASS" -HttpDetail $HttpPassDetail
+        Return
     }
 
     $FailureText = $FailureNotes -Join " "
-    If ($FailureText -Eq "") {
+    If ($FailureText -Eq $Null -Or $FailureText -Eq "") {
         $FailureText = "No headend probe looked like a captive portal."
     }
-    Write-CheckResult -Name "5 Headend probe" -Status "FAIL" -Detail "$SelectionNote $FailureText A timeout can also mean Always On blocked this script."
+    Write-HeadendResults -ProbeStatus "FAIL" -ProbeDetail "$SelectionNote $FailureText A timeout can also mean Always On blocked this script." -CertificateStatus $CertificateStatus -CertificateDetail $CertificateDetail -HttpStatus $HttpStatus -HttpDetail $HttpDetail
 }
 
 $CheckIntervalSeconds = 5
